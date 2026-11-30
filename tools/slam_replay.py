@@ -35,16 +35,19 @@ from followers import find_followers, names_behind  # noqa: E402
 
 def load(path: str) -> tuple[dict, list[dict]]:
     meta, rows = {}, []
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        for line in f:
-            try:
-                o = json.loads(line)
-            except json.JSONDecodeError:
-                break                      # 끝이 잘린 녹화 (전원이 갑자기 꺼짐 등): 거기까지만
-            if "meta" in o:
-                meta = o["meta"]
-            else:
-                rows.append(o)
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    break                  # 마지막 줄이 반만 써짐
+                if "meta" in o:
+                    meta = o["meta"]
+                else:
+                    rows.append(o)
+    except (EOFError, OSError) as e:       # 압축이 닫히기 전에 복사됨 (녹화 중 scp, 전원 꺼짐 등): 읽은 데까지만
+        print(f"주의: 녹화 끝이 잘림 ({type(e).__name__}) → 앞의 {len(rows)}바퀴만 씀. 다음엔 q 로 끝낸 뒤 복사")
     return meta, rows
 
 
