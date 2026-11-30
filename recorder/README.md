@@ -5,8 +5,8 @@ hub와 독립된 프로세스라서 recorder가 죽어도 대시보드는 영향
 
 ```
 로봇견/Pi/카메라 ──UDP 9000·HTTP──▶ hub(:8000) ──/ws──▶ recorder ──HTTPS──▶ Supabase
-                                                                     ├─ telemetry_log (행)
-                                                                     └─ Storage evidence (증거 사진)
+                                                                     └─ telemetry_log (행)
+(증거 사진·얼굴 사진은 Supabase 에 올리지 않는다: 허브 메모리에만 있고 허브를 끄면 사라짐)
 ```
 
 ## 무엇을 저장하나
@@ -19,11 +19,11 @@ hub와 독립된 프로세스라서 recorder가 죽어도 대시보드는 영향
 | `ready` | `all_ready`가 **바뀔 때만** | STANDBY 중 1초마다 오므로 전부 저장하지 않음. 첫 메시지는 저장하고, 같은 값이 계속 오면 건너뜀. `all_ready` 필드가 없으면 저장 안 함 |
 | `sound` | `alert`가 참일 때만 | |
 | `dog` | 로봇견별 **1초에 1건** | 나머지는 솎아냄 |
-| `camera` | `evidence`가 참일 때만 | 사진은 Storage에, 행에는 경로(`storage_path`)만 |
+| `camera` | `evidence`가 참일 때만 | **사진은 저장하지 않음** (2026-11-30부터). 촬영 시각·로봇견·`note`만 |
 | `face`, `pose` | **`inference_log` 테이블 하나**에 클래스만 (`kind` = `face` / `pose`) | 대시보드 [추론] 탭용. `telemetry_log`와 별도 테이블. 아래 "추론 기록" 참고 |
 | 그 외 | 저장 안 함 | |
 
-- 사진은 `evidence` 버킷의 `<from>/<밀리초>.jpg`에 저장된다. 버킷은 **비공개**다.
+- 증거 사진·얼굴 사진은 Supabase 에 올리지 않는다. 허브 메모리에만 있고 허브를 끄면 사라진다 (2026-11-30 결정). 예전에 만든 `evidence` 버킷은 그대로 두지만 더 이상 쓰지 않는다.
 - 같은 `(type, source, ts)`는 중복 저장되지 않는다(재접속 때 다시 오는 메시지 방지).
 - Supabase에 연결이 안 되면 메모리에 최대 5000행까지 쌓아 두고 재시도한다. 넘으면 오래된 것부터 버린다.
 - hub 연결이 끊기면 1초부터 최대 30초까지 늘려 가며 재접속한다.
@@ -87,13 +87,13 @@ PowerShell에서는 `CAMERAS="..." 명령` 같은 bash식 한 줄 환경변수 �
 Supabase 대시보드(프로젝트 `mechdog_patrol_monitor`)에서 본다.
 
 - **Table Editor → `telemetry_log`**: 행이 계속 늘어나는지, `ts`가 방금 시각인지 본다.
-- **Storage → `evidence` → `A/` 폴더**: 증거 사진이 있는지 본다.
+- **`camera` 행**: 촬영했다면 `payload` 에 `note`·`evidence` 만 있고 사진(`image`)은 없어야 한다.
 - SQL Editor에서:
   ```sql
   select type, source, count(*), max(ts) from telemetry_log group by 1, 2 order by 4 desc;
   ```
 
-손으로 증거 사진 한 장을 넣어 보는 테스트(카메라 IP는 상황에 맞게 바꾼다):
+손으로 증거 사진 한 장을 넣어 보는 테스트(카메라 IP는 상황에 맞게 바꾼다). `camera` 행은 생기지만 사진은 Storage 에 올라가지 않는다:
 ```python
 import base64, json, time, urllib.request
 jpg = urllib.request.urlopen("http://<카메라 IP>/capture", timeout=8).read()
@@ -111,7 +111,6 @@ urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8000/api/ingest"
 | `SUPABASE_URL 과 SUPABASE_SERVICE_KEY 가 필요합니다` | `cloud/supabase/.env`가 없거나 비어 있다. |
 | `insert failed: 401` / `403` | 키가 틀렸다. anon 키가 아니라 **service_role** 키여야 한다. |
 | `insert failed: 404` | 테이블이 없다. `schema.sql`을 실행했는지 본다. |
-| `evidence upload failed` | `evidence` 버킷이 없다. `schema.sql`의 마지막 줄을 실행한다. 행은 사진 없이도 저장된다. |
 | `hub connection lost` | hub가 꺼져 있다. 켜지면 자동 재접속한다. |
 | `dog` 행이 안 늘어남 | 로봇견이 hub(`<이 컴퓨터 IP>:9000` UDP)로 보내는지 본다. 대시보드에 보이는지가 먼저다. |
 | `camera` 행이 없음 | 정상이다. `evidence: true`인 메시지만 저장한다. 영상(`note: live`)은 저장하지 않는다. |

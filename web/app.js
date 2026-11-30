@@ -272,7 +272,7 @@
   document.querySelectorAll("[data-standby]").forEach((el) => { el.onclick = () => missionPost("/api/mission/standby"); });
   document.querySelectorAll("[data-contain]").forEach((el) => { el.onclick = () => missionPost("/api/mission/contain"); });
 
-  // ── 촬영: 서버가 실시간 영상의 지금 프레임을 증거 사진(camera, evidence)으로 보내고 recorder 가 Supabase 에 올린다 ──
+  // ── 촬영: 서버가 실시간 영상의 지금 프레임을 증거 사진(camera, evidence)으로 보낸다 (허브 메모리에만, Supabase 에는 안 올림) ──
   const shot = { busy: false };
   function takeShot() {
     shot.busy = true; renderDom();

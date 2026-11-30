@@ -462,7 +462,8 @@ async def mission_standby(request: Request):
 @app.post("/api/snapshot")
 async def snapshot(request: Request):
     """대시보드의 "촬영" 버튼. 실시간 영상이 연결된 로봇견마다 지금 프레임(마커 표시 없는 원본)을 증거 사진으로 남긴다.
-    evidence 가 참인 camera 메시지라 대시보드 증거 사진 칸에 뜨고, recorder 가 Supabase Storage evidence 버킷에 올린다."""
+    evidence 가 참인 camera 메시지라 대시보드 증거 사진 칸에 뜬다. 사진은 허브 메모리에만 있고 허브를 끄면 사라진다
+    (recorder 는 촬영 기록만 남기고 사진은 Supabase 에 올리지 않는다)."""
     if request.headers.get("cf-connecting-ip"):
         raise HTTPException(403, "공개 주소에서는 촬영할 수 없음")
     live = {name: feed.frame for name, feed in feeds.items() if feed.online and feed.frame}

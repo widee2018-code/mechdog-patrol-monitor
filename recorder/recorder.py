@@ -1,9 +1,7 @@
 """hub /ws 를 구독해 필요한 텔레메트리만 Supabase 에 기록한다. (recorder/README.md 참고)"""
 import asyncio
-import base64
 import json
 import os
-import re
 import time
 import urllib.error
 import urllib.request
@@ -22,7 +20,6 @@ def _clean(v):
 
 SUPABASE_URL = _clean(os.environ.get("SUPABASE_URL", "")).rstrip("/")
 SERVICE_KEY = _clean(os.environ.get("SUPABASE_SERVICE_KEY", ""))
-BUCKET = "evidence"
 FLUSH_SEC = 2.0
 BATCH_MAX = 200
 BUFFER_MAX = 5000  # 오프라인일 때 메모리에 쌓아 둘 최대 행 수 (넘으면 오래된 것부터 버림)
@@ -33,7 +30,6 @@ INFER_TABLE = "inference_log"  # 추론 탭(얼굴·행동): 클래스만 이 �
 INFER_KINDS = ("face", "pose")  # 메시지 type 이름
 INFER_LABEL_KEYS = ("label", "verdict", "action", "class")  # 클래스가 들어 있을 수 있는 필드, 앞에서부터 찾는다
 _last_infer = {}  # (종류, 카메라, 추적번호)별 마지막 클래스 (프레임마다 오므로 클래스가 바뀔 때만 기록)
-_data_url = re.compile(r"^data:image/jpeg;base64,(.*)$", re.S)
 
 
 def log(*a):
@@ -50,13 +46,6 @@ def _request(method, path, body=None, headers=None):
 
 def iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
-
-
-def upload_evidence(source, ts, jpeg):
-    path = f"{source}/{int(ts * 1000)}.jpg"
-    _request("POST", f"/storage/v1/object/{BUCKET}/{path}", jpeg,
-             {"Content-Type": "image/jpeg", "x-upsert": "true"})
-    return path
 
 
 async def to_row(msg):
@@ -83,14 +72,9 @@ async def to_row(msg):
     elif t == "camera":
         if not msg.get("evidence"):
             return None
-        msg = dict(msg)
-        m = _data_url.match(msg.pop("image", "") or "")
-        if m:
-            try:
-                msg["storage_path"] = await asyncio.to_thread(
-                    upload_evidence, source, ts, base64.b64decode(m.group(1)))
-            except Exception as e:  # 사진 업로드 실패해도 기록 행은 남긴다
-                log("evidence upload failed:", e)
+        # 증거 사진은 Supabase 에 올리지 않는다 (허브 메모리에만 있고 허브를 끄면 사라짐, 얼굴 사진과 같은 원칙).
+        # 촬영한 시각·로봇견·note 만 기록 행으로 남긴다.
+        msg = {k: v for k, v in msg.items() if k != "image"}
     else:
         return None
     return {"ts": iso(ts), "type": t, "source": source, "level": msg.get("level"), "payload": msg}
