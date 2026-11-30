@@ -484,6 +484,13 @@ async def state():
     return {"latest": latest, "events": history["event"], "evidence": history["evidence"]}
 
 
+@app.get("/api/view")
+async def view(request: Request):
+    """화면이 공개 주소(Cloudflare 터널)로 열렸는지. 공개면 대시보드가 조작 버튼을 처음부터 회색으로 보인다
+    (버튼 요청은 어차피 아래 각 API 가 cf-connecting-ip 를 보고 403 으로 막는다)."""
+    return {"public": bool(request.headers.get("cf-connecting-ip"))}
+
+
 @app.get("/api/dogs")
 async def dogs():
     """로봇견별 최신 상태와 미션 단계만 가볍게 (brain/marker_follow.py가 0.5초마다 읽는다)."""

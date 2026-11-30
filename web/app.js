@@ -36,6 +36,7 @@
 
   const S = {
     arena: null, connected: false, mission: "STANDBY", missionAt: Date.now(),
+    publicView: false,   // 공개 주소(Cloudflare 터널)로 연 화면이면 true → 조작 버튼을 모두 회색 (/api/view)
     incident: 0, incidentStart: 0,
     dogs: {},          // name -> {msg, seen}
     lidar: null, lidarSeen: 0,
@@ -223,7 +224,7 @@
       : "세 마리를 일렬로 세우고 모든 항목이 초록이 되면 탐사를 시작하세요 (회색 = 정보 없음)";
     // 시작 버튼은 확인견 B·C가 앞 개 마커를 인식했을 때만 (서버 /api/mission/start 도 같은 조건을 다시 확인한다)
     const waiting = ["B", "C"].filter((n) => !markerReady(n));
-    $("start").disabled = waiting.length > 0 || mission.busy;
+    $("start").disabled = S.publicView || waiting.length > 0 || mission.busy;
     if (mission.error) $("readySub").textContent = mission.error;
     else if (waiting.length) $("readySub").textContent += ` · 마커 인식 기다리는 중: ${waiting.join(", ")}`;
   }
@@ -371,6 +372,7 @@
     if (!ringing) siren.ackError = "";
     $("siren").classList.toggle("on", ringing);
     $("sirenAck").hidden = !ringing;
+    $("sirenAck").disabled = S.publicView;
     const arm = $("sirenArm");
     arm.textContent = siren.armed ? "🔔 알림 켜짐" : "🔔 알림 켜기";
     arm.classList.toggle("on", siren.armed);
@@ -392,7 +394,7 @@
     // 대기로: 대기 중에는 준비 칸에 흐리게(누를 수 없음), 그 밖에는 상단에 켜진 채로
     $("standby").hidden = S.mission === "STANDBY";
     document.querySelectorAll("[data-standby]").forEach((el) => {
-      el.disabled = mission.busy || S.mission === "STANDBY";
+      el.disabled = S.publicView || mission.busy || S.mission === "STANDBY";
       el.textContent = S.mission === "SUSPECT" ? "⏸ 대기 · 범인 아님" : "⏸ 대기";
     });
     // 포위: 사람을 발견했을 때(SUSPECT)만. 대기 중에는 준비 칸, 그 밖에는 상단에 보인다
@@ -400,10 +402,10 @@
     // 촬영: 실시간 영상이 하나라도 있을 때. 대기 중에는 준비 칸, 그 밖에는 상단 발견 옆에 보인다
     $("shotTop").hidden = S.mission === "STANDBY";
     const anyLive = DOGS.some((n) => S.cams[n]?.online);
-    document.querySelectorAll("[data-shot]").forEach((el) => { el.disabled = shot.busy || !anyLive; });
-    document.querySelectorAll("[data-contain]").forEach((el) => { el.disabled = mission.busy || !["SUSPECT", "CONFIRM"].includes(S.mission); });
+    document.querySelectorAll("[data-shot]").forEach((el) => { el.disabled = S.publicView || shot.busy || !anyLive; });
+    document.querySelectorAll("[data-contain]").forEach((el) => { el.disabled = S.publicView || mission.busy || !["SUSPECT", "CONFIRM"].includes(S.mission); });
     $("clock").textContent = fmtTime(Date.now());
-    $("conn").textContent = S.connected ? "연결됨" : "연결 끊김";
+    $("conn").textContent = (S.connected ? "연결됨" : "연결 끊김") + (S.publicView ? " · 공개 화면 (보기만)" : "");
     $("conn").classList.toggle("on", S.connected);
     const lidar = S.lidar && Date.now() - S.lidarSeen < STALE_MS ? `LiDAR 점 ${S.lidar.points.length}개` : "LiDAR 스캔 없음";
     const intr = S.intruder && Date.now() - S.intruder.seen < STALE_MS
@@ -676,6 +678,19 @@
     }).catch(() => {}).finally(() => setTimeout(pollCameras, 3000));
   }
 
+  // ── 공개 화면: Cloudflare 터널로 연 화면이면 조작 버튼을 처음부터 회색으로 (눌러도 허브가 403 이라 헷갈리지 않게) ──
+  function checkView() {
+    fetch("/api/view").then((r) => r.json()).then((v) => {
+      S.publicView = !!v.public;
+      if (!S.publicView) return;
+      document.body.classList.add("public-view");
+      document.querySelectorAll("#start, [data-standby], [data-contain], [data-shot], #sirenAck").forEach((el) => {
+        el.title = "공개 주소에서는 보기만 할 수 있어요 (조작은 같은 공유기에서 연 관제 화면에서)";
+      });
+      renderDom(); updateSiren();
+    }).catch(() => {});   // 옛 허브(/api/view 없음)면 예전처럼 둠
+  }
+
   // ── 소켓 ────────────────────────────────────────────────────
   function connect() {
     const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
@@ -691,6 +706,7 @@
 
   renderDom();
   renderLog();
+  checkView();
   setInterval(renderDom, 250);
   pollCameras();
   fetch("arena.json").then((r) => r.json()).then((a) => {

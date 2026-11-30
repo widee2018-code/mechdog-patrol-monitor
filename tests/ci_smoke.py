@@ -59,6 +59,8 @@ def test_hub() -> None:
         check(c.get("/api/dogs").json()["mission"] == "STANDBY", "공개 ingest 뒤에도 미션 STANDBY")
         r = c.post("/api/ingest", json={"type": "event", "from": "ci", "level": "info", "text": "ci"})
         check(r.status_code == 200, f"공유기 안 /api/ingest → {r.status_code} (200 이어야)")
+        pv, lv = c.get("/api/view", headers=pub).json(), c.get("/api/view").json()
+        check(pv == {"public": True} and lv == {"public": False}, f"/api/view: 공개 {pv}, 공유기 안 {lv} (공개면 화면 버튼 회색)")
 
 
 # ── frontier_sim ───────────────────────────────────────────────────
