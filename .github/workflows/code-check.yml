@@ -1,6 +1,6 @@
 # 푸시와 PR마다 코드가 깨지지 않았는지 본다 (로봇·C1·BreezySLAM 없이 약 2분).
 # 1) 모든 .py 문법 확인  2) tests/ci_smoke.py: 공개 주소 조작 막기(허브), frontier 시뮬레이터,
-#    frontier_drive 상태 기계(자동·--confirm·초음파). 로컬에서도 같은 명령: python tests/ci_smoke.py
+#    frontier_drive 상태 기계(자동·--confirm·초음파), 뒤따르는 B·C 찾기(followers). 로컬에서도 같은 명령: python tests/ci_smoke.py
 # push 를 막지는 않고, 실패하면 GitHub 에 빨간 ✗ 가 뜬다.
 name: code-check
 

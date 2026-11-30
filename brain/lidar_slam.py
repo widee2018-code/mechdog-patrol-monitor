@@ -13,6 +13,7 @@ C1을 USB로 꽂고 들고 천천히 걸으면, 스캔끼리 맞춰서(스캔 �
     python brain/lidar_slam.py --hub 127.0.0.1     # + 대시보드에 지도·현재 스캔·C1 위치 표시
     python brain/lidar_slam.py --hub 127.0.0.1 --no-window   # 창 없이 대시보드로만 (Pi·SSH용, Ctrl+C 로 끝)
     python brain/lidar_slam.py --hub 127.0.0.1 --dog A       # C1을 A 등에 얹었을 때: SLAM 위치를 Dog A 위치로도 보냄
+                                                             # + 뒤따르는 B·C 를 지도에서 빼고 위치를 보냄 (followers.py)
     python brain/lidar_slam.py --seconds 20        # 창 없이 20초 돌리고 지도 저장
 
 대시보드 전송 (--hub):
@@ -51,6 +52,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from lidar_bridge import BAUD_C1, RPLidar, find_port, stop_on_sigterm, to_points  # noqa: E402
+from followers import Tracker, find_followers, names_behind  # noqa: E402
 
 try:
     from breezyslam.algorithms import RMHC_SLAM
@@ -87,8 +89,12 @@ class Mapper:
     """LiDAR 읽기 + SLAM 을 별도 스레드에서 돌리고, 최신 지도·위치를 꺼내 쓰게 한다."""
 
     def __init__(self, lidar: RPLidar, map_px: int, map_m: float, max_m: float, flip: bool,
-                 hole_mm: int = 600, quality: int = 50):
+                 hole_mm: int = 600, quality: int = 50, followers: bool = False):
         self.lidar = lidar
+        # True 이면 뒤따르는 확인견(뒤쪽 작은 덩어리)을 SLAM 에 넣지 않고 last_dogs 에 남긴다 (followers.py)
+        self.followers = followers
+        self.last_dogs: list[tuple[float, float]] = []   # [(거리 m, 방향 °)] 정면 기준 반시계, 가까운 순
+        self.masked = 0
         self.map_px, self.map_m = map_px, map_m
         self.max_mm = max_m * 1000
         self.flip = flip
@@ -134,6 +140,11 @@ class Mapper:
                 if len(bins) < MIN_POINTS:
                     self.skipped += 1
                     continue
+                dogs: list = []
+                if self.followers:
+                    dogs, mask = find_followers(bins, max_m=min(2.5, self.max_mm / 1000))
+                    for k in mask:          # 지운 칸은 scan_array 가 양옆 배경 거리로 메운다
+                        bins.pop(k, None)
                 dist = scan_array(bins, self.max_mm)
                 with self.lock:
                     on = self.map_on
@@ -142,6 +153,8 @@ class Mapper:
                         self.map_skipped += 1
                     self.path.append(self.slam.getpos())
                     self.last_rev = rev
+                    self.last_dogs = dogs
+                    self.masked += bool(dogs)
                     self.updates += 1
         except Exception as e:  # 스레드 안 오류를 메인에 알림
             self.error = e
@@ -289,11 +302,33 @@ def push(mapper: Mapper, arena: Arena, sender: Sender, args, grid, path, state: 
             # 배터리·센서·state 값을 덮어쓰지 않는다 (허브가 dog 메시지를 합침)
             sender.udp_send({"type": "dog", "from": args.dog, "ts": round(now, 3),
                              "x": round(x, 3), "y": round(y, 3), "heading_deg": round(hd, 1)})
+            if mapper.followers:
+                push_followers(mapper, sender, args.dog, x, y, hd, now, state)
     if now - state.get("map", 0) >= 1.0:
         state["map"] = now
         msg = map_message(grid, path, mapper, arena, args.send_res, getattr(args, "raw_view", False))
         if msg:
             sender.http_send(msg)
+
+
+def push_followers(mapper: Mapper, sender: Sender, carrier: str, x: float, y: float, hd: float, now: float,
+                   state: dict) -> None:
+    """C1 에서 찾은 뒤 개 위치 → dog 메시지 (pos_src "c1"). 허브는 마커 계산보다 이것을 먼저 쓴다.
+    방향은 재지 않으므로 바로 앞 개를 보고 있다고 본다 (따라가는 중이니 대체로 맞음)."""
+    with mapper.lock:
+        dogs = list(mapper.last_dogs)
+    tr = state.setdefault("tracker", Tracker(names_behind(carrier)))
+    pts = [(x + d * math.cos(math.radians(hd + b)), y + d * math.sin(math.radians(hd + b))) for d, b in dogs]
+    seen = tr.update(pts, now)
+    ahead = (x, y)
+    for n in tr.names:
+        if n not in seen:
+            continue
+        fx, fy = seen[n]
+        head = math.degrees(math.atan2(ahead[1] - fy, ahead[0] - fx)) % 360
+        sender.udp_send({"type": "dog", "from": n, "ts": round(now, 3), "pos_src": "c1",
+                         "x": round(fx, 3), "y": round(fy, 3), "heading_deg": round(head, 1)})
+        ahead = (fx, fy)
 
 
 # ── 저장·화면 ──────────────────────────────────────────────────────
@@ -386,6 +421,8 @@ def main() -> None:
     g.add_argument("--dog", choices=["A", "B", "C"],
                    help="C1 을 얹은 로봇견: SLAM 위치를 그 개의 dog 메시지(x, y, heading_deg)로도 5 Hz 전송. "
                         "C1 정면을 개 머리 방향과 맞춰 얹고, 시작할 때 개 위치·방향을 --origin·--mount 로")
+    g.add_argument("--no-followers", action="store_true",
+                   help="--dog 일 때 뒤따르는 개를 지도에서 빼고 위치를 보내는 기능 끄기 (followers.py)")
     args = ap.parse_args()
 
     port = args.port or find_port()
@@ -405,7 +442,8 @@ def main() -> None:
     info = lidar.info()
     status, _ = lidar.health()
     print(f"[{port}] model={info['model']} fw={info['firmware']} 상태={status}")
-    mapper = Mapper(lidar, args.map_px, args.map_m, args.max, args.flip, args.hole, args.quality)
+    follow = bool(args.dog) and not args.no_followers and bool(names_behind(args.dog))
+    mapper = Mapper(lidar, args.map_px, args.map_m, args.max, args.flip, args.hole, args.quality, follow)
     arena = Arena(args.origin, args.mount, args.map_m)
     sender = Sender(args.hub, args.http_port, args.udp_port, args.token) if args.hub else None
     if args.dog and not sender:
@@ -413,7 +451,8 @@ def main() -> None:
     if sender:
         print(f"대시보드로 전송: 지도 {sender.url} (1초), 스캔 udp://{args.hub}:{args.udp_port} (5 Hz) · "
               f"시작 위치 {args.origin}, 방향 {args.mount:g}°" + (", 반전" if args.flip else "")
-              + (f" · Dog {args.dog} 위치로도 보냄" if args.dog else ""))
+              + (f" · Dog {args.dog} 위치로도 보냄" if args.dog else "")
+              + (f" · 뒤 {'·'.join(names_behind(args.dog))} 는 지도에서 빼고 위치만" if follow else ""))
     th = threading.Thread(target=mapper.run, daemon=True)
     th.start()
     out = Path(args.out)

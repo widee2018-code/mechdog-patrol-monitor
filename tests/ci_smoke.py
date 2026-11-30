@@ -1,7 +1,7 @@
 """CI 코드 검사 (.github/workflows/code-check.yml). 로봇·C1·BreezySLAM 없이 몇 분 안에 끝나는 것만.
 
     python tests/ci_smoke.py            # 전부
-    python tests/ci_smoke.py hub drive  # 고른 것만 (hub, sim, drive)
+    python tests/ci_smoke.py hub drive  # 고른 것만 (hub, sim, drive, followers)
 
 검사
 - hub:   공개 주소(cf-connecting-ip)에서 미션·사이렌·촬영·/api/ingest 는 403, 공유기 안 /api/ingest 는 200, 미션이 안 바뀜
@@ -9,6 +9,8 @@
 - drive: brain/frontier_drive.Driver 를 시뮬레이터 세상에서 (실물 frontier_drive 와 같은 상태 기계)
          자동 탐사 완료 · 제자리에서 이어서 도는 각 ≤ 50° (45° 씩 쉬기) · --confirm 제안마다 y 로 완료 ·
          C1 에 안 보이는 상자가 있어도 초음파로 피해서 완료 (막혀서 목표 제외 0번)
+- followers: brain/followers.py 를 가짜 C1 스캔으로. A 뒤 B·C 를 찾아 지도에서 빼고 이름이 유지되는지,
+         벽·앞 물체는 안 빼는지. 허브가 C1 위치를 마커 계산보다 먼저 쓰고, 연결 안 된 개 이름은 버리는지
 실패하면 무엇이 틀렸는지 출력하고 종료 코드 1.
 """
 
@@ -141,7 +143,83 @@ def test_drive() -> None:
     print(f"  ({time.time() - t0:.0f} s)")
 
 
-TESTS = {"hub": test_hub, "sim": test_sim, "drive": test_drive}
+# ── followers (뒤따르는 B·C) ───────────────────────────────────────
+
+def fake_scan(boxes, room=2.0, a=(0.0, 0.0, 0.0), noise=0.0):
+    """정사각형 방(반 변 room m) + 상자들 [(x, y, 반 폭, 반 길이)] 을 A 위치·방향 a 에서 본 1° 칸 (lidar_slam.Mapper 형식)."""
+    import random
+    ax, ay, ah = a
+    bins = {}
+    for k in range(360):
+        ang = math.radians(ah + k - 180)
+        c, s_ = math.cos(ang), math.sin(ang)
+        d = 0.05
+        while d < 8:
+            x, y = ax + d * c, ay + d * s_
+            if abs(x) >= room or abs(y) >= room or any(abs(x - bx) <= hw and abs(y - by) <= hl for bx, by, hw, hl in boxes):
+                break
+            d += 0.005
+        bins[k] = (0.0, (d + random.uniform(-noise, noise)) * 1000)
+    return bins
+
+
+def test_followers() -> None:
+    print("followers: C1 스캔에서 뒤따르는 B·C 찾기")
+    from followers import Tracker, find_followers, names_behind
+    import random
+    random.seed(1)
+
+    check(names_behind("A") == ["B", "C"] and names_behind("B") == ["C"] and names_behind("C") == [], "줄 순서 A → B → C")
+    # A (0,0) 동쪽(+x)을 봄. B 는 0.55 m 뒤 약간 왼쪽, C 는 1.2 m 뒤 오른쪽 (일직선이 아니라 둘 다 보임)
+    B, C = (-0.55, 0.12, 0.08, 0.12), (-1.2, -0.25, 0.08, 0.12)
+    bins = fake_scan([B, C], noise=0.01)
+    dogs, mask = find_followers(bins)
+    got = [(d * math.cos(math.radians(b)), d * math.sin(math.radians(b))) for d, b in dogs]
+    check(len(dogs) == 2, f"B·C 2마리 찾음 ({len(dogs)}마리)")
+    if len(got) == 2:
+        eb = math.hypot(got[0][0] - B[0], got[0][1] - B[1])
+        ec = math.hypot(got[1][0] - C[0], got[1][1] - C[1])
+        check(eb < 0.12 and ec < 0.12, f"위치 오차 B {eb * 100:.0f} cm, C {ec * 100:.0f} cm (12 cm 안)")
+    left = {k: v for k, v in bins.items() if k not in mask}
+    close = [k for k, (_, mm) in left.items() if mm < 1800 and (k <= 70 or k >= 290)]
+    check(not close, f"지운 뒤 뒤쪽에 방 벽(2 m)보다 가까운 점 {len(close)}개 (0 이어야)")
+    front = [k for k in mask if 75 < k < 285]
+    check(len(mask) < 60 and not front, f"지운 칸 {len(mask)}개, 뒤쪽 밖 {len(front)}개 (덩어리 근처만)")
+
+    dogs, mask = find_followers(fake_scan([], a=(-1.6, 0.0, 0.0)))   # 벽에 등을 대고 섬 (뒤 벽 0.4 m)
+    check(not dogs and not mask, f"뒤 벽 0.4 m: 개 {len(dogs)}마리, 지운 칸 {len(mask)} (0 이어야)")
+    dogs, _ = find_followers(fake_scan([(0.6, 0.0, 0.08, 0.08)]))   # 앞 기둥
+    check(not dogs, f"앞의 작은 기둥은 개로 안 봄 ({len(dogs)}마리)")
+    wide = find_followers(fake_scan([(-0.7, 0.0, 0.08, 0.5)]))[0]   # 뒤에 1 m 폭 상자
+    check(not wide, f"뒤의 1 m 폭 물체는 개로 안 봄 ({len(wide)}마리)")
+
+    tr = Tracker(["B", "C"])
+    t1 = tr.update([(-0.5, 0.0), (-1.1, 0.0)], 0.0)
+    t2 = tr.update([(-0.95, 0.1)], 0.2)                              # B 가 가려져 C 만 보임
+    t3 = tr.update([(-0.55, 0.05), (-0.9, 0.1)], 0.4)
+    check(t1 == {"B": (-0.5, 0.0), "C": (-1.1, 0.0)} and t2 == {"C": (-0.95, 0.1)}
+          and t3 == {"B": (-0.55, 0.05), "C": (-0.9, 0.1)}, f"이름 유지: {t1} / {t2} / {t3}")
+
+    from fastapi.testclient import TestClient
+    import server.app as hub
+    with TestClient(hub.app) as c:
+        ing = lambda m: c.post("/api/ingest", json=m)
+        ing({"type": "dog", "from": "C", "pos_src": "c1", "x": 1.0, "y": 1.0, "heading_deg": 0})
+        check("dog:C" not in hub.latest or "x" not in hub.latest["dog:C"], "연결 안 된 C 의 C1 위치는 버림")
+        ing({"type": "dog", "from": "A", "x": 2.0, "y": 2.0, "heading_deg": 90})
+        ing({"type": "dog", "from": "B", "front_cm": 50, "rssi": -50})
+        ing({"type": "dog", "from": "B", "pos_src": "c1", "x": 2.0, "y": 1.4, "heading_deg": 90})
+        ing({"type": "dog", "from": "B", "marker": [0.3, 20.0], "follow": "follow"})
+        b = hub.latest["dog:B"]
+        check(b.get("pos_src") == "c1" and b.get("y") == 1.4, f"C1 위치가 최신이면 마커 계산 안 씀 ({b.get('pos_src')}, y {b.get('y')})")
+        time.sleep(hub.C1_POSE_FRESH + 0.1)
+        ing({"type": "dog", "from": "A", "x": 2.0, "y": 2.0, "heading_deg": 90})
+        ing({"type": "dog", "from": "B", "marker": [0.3, 0.0], "follow": "follow"})
+        b = hub.latest["dog:B"]
+        check(b.get("pos_src") == "marker", f"C1 위치가 끊기면 마커 계산으로 ({b.get('pos_src')})")
+
+
+TESTS = {"hub": test_hub, "sim": test_sim, "drive": test_drive, "followers": test_followers}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or list(TESTS):

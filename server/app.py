@@ -93,6 +93,7 @@ LEADER = {"B": "A", "C": "B"}
 MARKER_BACK_M = 0.10   # 앞 개 중심 → 등 뒤 마커 (뒤쪽으로)
 CAM_FWD_M = 0.10       # 뒤 개 중심 → 카메라 (앞쪽으로)
 POSE_MAX_AGE = 1.0     # 앞 개 위치가 이보다 오래되면 계산하지 않음 (초)
+C1_POSE_FRESH = 0.6    # C1 이 찾은 뒤 개 위치(pos_src "c1")가 이보다 최신이면 마커 계산 위치를 쓰지 않음 (초)
 
 
 def follower_pose(name: str, marker, ts: float) -> dict | None:
@@ -167,6 +168,12 @@ def ingest(msg: dict) -> None:
         return
     msg.setdefault("ts", time.time())
     kind = msg["type"]
+    if kind == "dog" and msg.get("pos_src") == "c1":
+        # C1(lidar_slam·frontier_drive)이 A 뒤에서 찾은 B·C 위치. 실제로 연결된 적 없는 개 이름이면 버린다
+        # (A 뒤에 선 사람 등을 없는 로봇견으로 띄우지 않게)
+        cur = latest.get(f"dog:{msg.get('from')}", {})
+        if not any(k in cur for k in ("self_ts", "ready_ts", "follow_ts")):
+            return
     if kind == "mission":
         on_mission(msg)
     elif kind == "detect":
@@ -197,6 +204,9 @@ def ingest(msg: dict) -> None:
     asyncio.get_running_loop().create_task(broadcast(msg))
     # 확인견의 마커 측정 → 위치 계산. 계산한 위치도 dog 메시지라 C 는 방금 계산한 B 위치를 바로 쓸 수 있다
     if kind == "dog" and msg.get("from") in LEADER and msg.get("marker"):
+        cur = latest.get(f"dog:{msg['from']}", {})
+        if cur.get("pos_src") == "c1" and msg["ts"] - cur.get("pos_ts", 0) < C1_POSE_FRESH:
+            return   # C1 위치가 최신이면 그것을 씀 (방향 가정이 없어 돌 때도 정확)
         pose = follower_pose(msg["from"], msg["marker"], msg["ts"])
         if pose:
             ingest(pose)

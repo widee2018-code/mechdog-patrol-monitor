@@ -92,7 +92,7 @@
       // ready 는 marker_follow.py 만 보낸다. state 는 dog_cmd.py 도 보내서 덮어쓰므로 ready 받은 시각을 따로 둔다
       // 로봇견 자신이 보낸 메시지(front_cm·rssi 가 있음)는 따로 시각을 둔다 (서버 self_ts 와 같은 기준)
       const msg = { ...prev?.msg, ...m };
-      if ("x" in m) msg.pos_src = m.pos_src;   // 위치 출처(marker = 허브가 마커 체인으로 계산)는 위치와 같이 바뀐다
+      if ("x" in m) msg.pos_src = m.pos_src;   // 위치 출처(marker = 허브가 마커 체인으로 계산, c1 = A 의 C1 스캔)는 위치와 같이 바뀐다
       S.dogs[m.from] = { msg, seen: Date.now(), readySeen: "ready" in m ? Date.now() : prev?.readySeen,
         selfSeen: "front_cm" in m || "rssi" in m ? Date.now() : prev?.selfSeen,
         posSeen: "x" in m ? Date.now() : prev?.posSeen };
@@ -176,7 +176,7 @@
       <div class="kv"><span>배터리</span><b class="${lv}">${num(v, 2)} V</b></div>
       <div class="batt ${lv}"><i style="width:${typeof v === "number" ? battPct(v) : 0}%"></i></div>
       <div class="kv"><span>앞 장애물</span><b class="${m.front_cm != null && m.front_cm < 15 ? "warn" : ""}">${m.front_cm ?? "—"} cm</b></div>
-      <div class="kv"><span>위치 · 방향${m.pos_src === "marker" ? " (마커 추정)" : ""}</span><b class="${typeof m.x === "number" && !posFresh(d) ? "warn" : ""}">(${num(m.x, 2)}, ${num(m.y, 2)}) · ${num(m.heading_deg, 0)}°</b></div>
+      <div class="kv"><span>위치 · 방향${m.pos_src === "marker" ? " (마커 추정)" : m.pos_src === "c1" ? " (A의 C1)" : ""}</span><b class="${typeof m.x === "number" && !posFresh(d) ? "warn" : ""}">(${num(m.x, 2)}, ${num(m.y, 2)}) · ${num(m.heading_deg, 0)}°</b></div>
       <div class="kv"><span>기울기 · Wi-Fi</span><b class="${m.tilt === "fallen" ? "warn" : ""}">${m.tilt === "fallen" ? "넘어짐" : m.tilt === "ok" ? "정상" : esc(m.tilt ?? "—")}${typeof m.tilt_deg === "number" ? ` ${m.tilt_deg}°` : ""} · ${m.rssi ?? "—"} dBm</b></div>
       ${extra}
     </article>`;

@@ -502,6 +502,8 @@ def main() -> None:
     g.add_argument("--origin", type=float, nargs=2, default=default_origin, metavar=("X", "Y"))
     g.add_argument("--mount", type=float, default=90.0)
     g.add_argument("--send-res", type=float, default=0.04)
+    g.add_argument("--no-followers", action="store_true",
+                   help="뒤따르는 B·C 를 지도에서 빼고 위치를 보내는 기능 끄기 (기본: 켬, followers.py)")
     g.add_argument("--no-window", action="store_true", help="지도 창 없이 (키는 터미널에서)")
     g = ap.add_argument_group("미션 (5단계, --hub 의 /api/dogs 를 0.5초마다 읽음)")
     g.add_argument("--no-mission", action="store_true", help="대시보드 미션을 무시 (g·스페이스로만)")
@@ -517,7 +519,9 @@ def main() -> None:
     lidar = RPLidar(port, a.baud)
     info, (status, _) = lidar.info(), lidar.health()
     print(f"[{port}] C1 model={info['model']} 상태={status}")
-    mapper = Mapper(lidar, a.map_px, a.map_m, a.max, a.flip, a.hole, a.quality)
+    from followers import names_behind
+    mapper = Mapper(lidar, a.map_px, a.map_m, a.max, a.flip, a.hole, a.quality,
+                    followers=not a.no_followers and bool(names_behind(a.name)))
     arena = Arena(a.origin, a.mount, a.map_m)
     sender = Sender(a.hub, a.http_port, a.udp_port, a.token) if a.hub else None
     cell = a.map_m / a.map_px
