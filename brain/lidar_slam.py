@@ -15,6 +15,7 @@ C1을 USB로 꽂고 들고 천천히 걸으면, 스캔끼리 맞춰서(스캔 �
     python brain/lidar_slam.py --hub 127.0.0.1 --dog A       # C1을 A 등에 얹었을 때: SLAM 위치를 Dog A 위치로도 보냄
                                                              # + 뒤따르는 B·C 를 지도에서 빼고 위치를 보냄 (followers.py)
     python brain/lidar_slam.py --seconds 20        # 창 없이 20초 돌리고 지도 저장
+    python brain/lidar_slam.py --no-window --record  # + 매 바퀴 원본 스캔을 maps/rec_<시각>.jsonl.gz 로 녹화 (tools/slam_replay.py 로 다시 돌림)
 
 대시보드 전송 (--hub):
 - 지도: 1초마다 `map` 메시지 (PNG, HTTP POST /api/ingest, 크기 때문에 UDP 아님)
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import json
 import math
 import os
@@ -85,12 +87,51 @@ def scan_array(bins: dict[int, tuple[float, float]], max_mm: float) -> list[int]
     return out
 
 
+def rev_bins(rev, flip: bool) -> dict[int, tuple[float, float]]:
+    """C1 한 바퀴 [(각도°, 거리 m, 품질)] → BreezySLAM 1° 칸 {k: (칸 가운데와의 각도 차, 거리 mm)}.
+
+    BreezySLAM 은 한 바퀴에 scan_size(360)점까지만 받는다 (넘으면 C 코드에서 메모리 넘침 → 강제 종료).
+    C1 은 한 바퀴 약 460점이라 1° 칸마다 칸 가운데에 가장 가까운 각도의 점 하나만 남긴다.
+    BreezySLAM 은 입력 각도 a 를 센서 정면 기준 반시계 (a - 180)° 로 쓴다.
+    C1 은 시계 방향이라 a_in = 180 - a_cw 로 바꿔야 지도가 좌우로 뒤집히지 않는다 (--flip 이면 반대).
+    BreezySLAM 칸 k = 그 각도 k° 이므로 각도 목록 없이 360칸 배열로 바로 준다.
+    """
+    bins: dict[int, tuple[float, float]] = {}
+    for a, d, *_ in rev:
+        mm = d * 1000
+        if mm <= 0:
+            continue          # 반사 없음: scan_array 가 이웃으로 메움
+        t = (180 + a) % 360 if flip else (180 - a) % 360
+        k = int(round(t)) % 360
+        off = abs(t - round(t))
+        if k not in bins or off < bins[k][0]:
+            bins[k] = (off, mm)
+    return bins
+
+
+def rec_path(out_dir, prefix: str) -> Path:
+    """녹화 파일 이름: maps/<prefix>_<시각>.jsonl.gz"""
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    return Path(out_dir) / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.jsonl.gz"
+
+
 class Mapper:
-    """LiDAR 읽기 + SLAM 을 별도 스레드에서 돌리고, 최신 지도·위치를 꺼내 쓰게 한다."""
+    """LiDAR 읽기 + SLAM 을 별도 스레드에서 돌리고, 최신 지도·위치를 꺼내 쓰게 한다.
+
+    record 를 주면 매 바퀴 한 줄씩 gzip JSON 으로 녹화한다 (tools/slam_replay.py 로 설정을 바꿔 다시 돌림):
+    {"t", "rev": [[각도°, 거리 mm], ...] (C1 원본), "cmd": [속도, 회전], "front": 초음파 cm, "note": 상태,
+     "map_on", "pose": [x mm, y mm, 각도°] (이 실행의 SLAM 결과), "skip": 점이 모자라 버린 바퀴}
+    cmd·front·note 는 부르는 쪽(frontier_drive)이 매 순간 넣어 준다.
+    """
 
     def __init__(self, lidar: RPLidar, map_px: int, map_m: float, max_m: float, flip: bool,
-                 hole_mm: int = 600, quality: int = 50, followers: bool = False):
+                 hole_mm: int = 600, quality: int = 50, followers: bool = False, record: str | None = None):
         self.lidar = lidar
+        self.cmd: tuple[int, int] = (0, 0)   # 지금 로봇견에 보내는 (속도, 회전) — 녹화용
+        self.front: float | None = None      # 초음파 앞 거리 cm — 녹화용
+        self.note = ""                       # 부르는 쪽 상태 (frontier_drive Driver.state) — 녹화용
+        self.rec = gzip.open(record, "wt", encoding="utf-8") if record else None
+        self.rec_lines = 0
         # True 이면 뒤따르는 확인견(뒤쪽 작은 덩어리)을 SLAM 에 넣지 않고 last_dogs 에 남긴다 (followers.py)
         self.followers = followers
         self.last_dogs: list[tuple[float, float]] = []   # [(거리 m, 방향 °)] 정면 기준 반시계, 가까운 순
@@ -127,18 +168,11 @@ class Mapper:
                 # BreezySLAM 은 입력 각도 a 를 센서 정면 기준 반시계 (a - 180)° 로 쓴다.
                 # C1 은 시계 방향이라 a_in = 180 - a_cw 로 바꿔야 지도가 좌우로 뒤집히지 않는다 (--flip 이면 반대).
                 # BreezySLAM 칸 k = 그 각도 k° 이므로 각도 목록 없이 360칸 배열로 바로 준다.
-                bins: dict[int, tuple[float, float]] = {}
-                for a, d, _ in rev:
-                    mm = d * 1000
-                    if mm <= 0:
-                        continue          # 반사 없음: 아래에서 이웃으로 메움
-                    t = (180 + a) % 360 if self.flip else (180 - a) % 360
-                    k = int(round(t)) % 360
-                    off = abs(t - round(t))
-                    if k not in bins or off < bins[k][0]:
-                        bins[k] = (off, mm)
+                t_rev = time.time()
+                bins = rev_bins(rev, self.flip)
                 if len(bins) < MIN_POINTS:
                     self.skipped += 1
+                    self._record(t_rev, rev, None, skip=True)
                     continue
                 dogs: list = []
                 if self.followers:
@@ -156,8 +190,36 @@ class Mapper:
                     self.last_dogs = dogs
                     self.masked += bool(dogs)
                     self.updates += 1
+                    pose = self.path[-1]
+                self._record(t_rev, rev, pose, map_on=on)
         except Exception as e:  # 스레드 안 오류를 메인에 알림
             self.error = e
+
+    def record_meta(self, meta: dict) -> None:
+        """녹화 첫 줄: 실행 설정 (재생 때 같은 설정으로 시작하려고)."""
+        if self.rec:
+            with self.lock:
+                self.rec.write(json.dumps({"meta": meta}, ensure_ascii=False, default=str) + "\n")
+
+    def _record(self, t, rev, pose, map_on=None, skip=False) -> None:
+        if not self.rec:
+            return
+        row = {"t": round(t, 3), "rev": [[round(a, 2), int(d * 1000)] for a, d, *_ in rev],
+               "cmd": list(self.cmd), "front": self.front, "note": self.note, "map_on": map_on,
+               "pose": [round(v, 1) for v in pose] if pose else None}
+        if skip:
+            row["skip"] = True
+        with self.lock:
+            if self.rec:
+                self.rec.write(json.dumps(row, separators=(",", ":")) + "\n")
+                self.rec_lines += 1
+
+    def close(self) -> None:
+        """녹화 파일 닫기 (스레드를 멈춘 뒤에)."""
+        with self.lock:
+            if self.rec:
+                self.rec.close()
+                self.rec = None
 
     def snapshot(self) -> tuple[np.ndarray, list[tuple[float, float, float]]]:
         with self.lock:
@@ -408,6 +470,7 @@ def main() -> None:
     ap.add_argument("--seconds", type=float, help="창 없이 이 시간만 돌리고 저장 (Pi·SSH용)")
     ap.add_argument("--no-window", action="store_true", help="지도 창 없이 (Ctrl+C 로 끝, 끝낼 때 저장)")
     ap.add_argument("--out", default=str(ROOT / "maps"), help="저장 폴더")
+    ap.add_argument("--record", action="store_true", help="매 바퀴 원본 스캔을 <out>/rec_<시각>.jsonl.gz 로 녹화 (tools/slam_replay.py)")
     g = ap.add_argument_group("대시보드 (--hub 를 주면 보냄)")
     g.add_argument("--hub", help="허브 IP (예: 127.0.0.1)")
     g.add_argument("--http-port", type=int, default=8000)
@@ -443,7 +506,11 @@ def main() -> None:
     status, _ = lidar.health()
     print(f"[{port}] model={info['model']} fw={info['firmware']} 상태={status}")
     follow = bool(args.dog) and not args.no_followers and bool(names_behind(args.dog))
-    mapper = Mapper(lidar, args.map_px, args.map_m, args.max, args.flip, args.hole, args.quality, follow)
+    rec = rec_path(args.out, "rec") if args.record else None
+    mapper = Mapper(lidar, args.map_px, args.map_m, args.max, args.flip, args.hole, args.quality, follow, record=rec)
+    if rec:
+        mapper.record_meta({"program": "lidar_slam", **vars(args)})
+        print(f"녹화: {rec}")
     arena = Arena(args.origin, args.mount, args.map_m)
     sender = Sender(args.hub, args.http_port, args.udp_port, args.token) if args.hub else None
     if args.dog and not sender:
@@ -496,6 +563,7 @@ def main() -> None:
     finally:
         mapper.stop.set()
         th.join(timeout=2)
+        mapper.close()
         if mapper.error:
             print(f"\nLiDAR/SLAM 오류: {mapper.error}")
         grid, path = mapper.snapshot()

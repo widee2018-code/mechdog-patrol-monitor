@@ -432,7 +432,7 @@ STATE_EN = {"hold": "HOLD (g)", "settle": "SCAN", "turn": "TURN", "walk": "WALK"
 
 def main() -> None:
     from lidar_bridge import BAUD_C1, Keys, RPLidar, find_port, stop_on_sigterm
-    from lidar_slam import Arena, Mapper, Sender, clean_view, push, save
+    from lidar_slam import Arena, Mapper, Sender, clean_view, push, rec_path, save
 
     import matplotlib
     matplotlib.use("Agg")   # 화면은 OpenCV 창. matplotlib 은 끝날 때 지도 그림 저장에만
@@ -510,6 +510,8 @@ def main() -> None:
     g.add_argument("--behind", help="바로 뒤 개 이름 (예: B). 그 개가 마커를 놓치면 서서 기다림 (#11, teleop --behind 와 같음)")
     g.add_argument("--link-sec", type=float, default=2.0, help="뒤 개 상태가 이보다 오래되면 무시 (초)")
     g.add_argument("--out", default=str(ROOT / "maps"))
+    g.add_argument("--record", action="store_true",
+                   help="매 바퀴 원본 스캔·보낸 명령·초음파를 <out>/drive_<시각>.jsonl.gz 로 녹화 (tools/slam_replay.py 로 설정을 바꿔 다시 돌림)")
     a = ap.parse_args()
     a.dog_ip, a.dog = a.dog, (a.name if a.hub else None)   # lidar_slam.push 는 a.dog 를 대시보드 이름으로 씀
 
@@ -520,8 +522,12 @@ def main() -> None:
     info, (status, _) = lidar.info(), lidar.health()
     print(f"[{port}] C1 model={info['model']} 상태={status}")
     from followers import names_behind
+    rec = rec_path(a.out, "drive") if a.record else None
     mapper = Mapper(lidar, a.map_px, a.map_m, a.max, a.flip, a.hole, a.quality,
-                    followers=not a.no_followers and bool(names_behind(a.name)))
+                    followers=not a.no_followers and bool(names_behind(a.name)), record=rec)
+    if rec:
+        mapper.record_meta({"program": "frontier_drive", **{k: v for k, v in vars(a).items()}})
+        print(f"녹화: {rec}")
     arena = Arena(a.origin, a.mount, a.map_m)
     sender = Sender(a.hub, a.http_port, a.udp_port, a.token) if a.hub else None
     cell = a.map_m / a.map_px
@@ -623,6 +629,7 @@ def main() -> None:
                 log("SLAM 위치가 1초 넘게 안 바뀜 → 멈춤 (C1 연결 확인 후 g)", "warn")
             front = link.front_cm if link and link.fresh(1.5) else None
             v, left = drv.step(now, x, y, th, lambda: mapper.snapshot()[0], wait=wait, front_cm=front)
+            mapper.cmd, mapper.front, mapper.note = (int(v), int(left)), front, drv.state   # 녹화용 (재생 때 이동량 추정)
             if (v, left) != (0, 0):
                 if now - last_send >= 0.1:
                     dog.move(v, left)
@@ -675,6 +682,9 @@ def main() -> None:
             keys.__exit__(None, None, None)
         mapper.stop.set()
         th_.join(timeout=2)
+        mapper.close()
+        if rec:
+            print(f"녹화: {rec} ({mapper.rec_lines}바퀴)")
         if mapper.error:
             print(f"LiDAR/SLAM 오류: {mapper.error}")
         grid, path = mapper.snapshot()
