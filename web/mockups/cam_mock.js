@@ -185,7 +185,7 @@
       raw.rush = grow > 0.25 && upright && legsStraight;
       why.rush = `몸 크기 1초에 ${(grow * 100).toFixed(0)}% 커짐`;
       const armOut = (s, w) => Math.abs(k[w][0] - k[s][0]) / H;
-      raw.reach = f.h > 0.75 && Math.max(armOut(5, 9), armOut(6, 10)) > 0.22;
+      raw.reach = f.h > 0.75 && Math.max(armOut(5, 9), armOut(6, 10)) > 0.30;   // 0.22 → 0.30 (12-01, brain/pose_rules.py 와 같게)
       why.reach = `몸 높이 ${(f.h * 100).toFixed(0)}% · 팔 뻗음 ${Math.max(armOut(5, 9), armOut(6, 10)).toFixed(2)}`;
       raw.crouch = f.kneeL < 110 && f.kneeR < 110 && f.torso < 35 && motion < 0.6;
       why.crouch = `무릎 ${f.kneeL.toFixed(0)}° / ${f.kneeR.toFixed(0)}°`;

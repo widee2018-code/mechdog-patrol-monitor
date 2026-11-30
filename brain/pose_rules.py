@@ -146,7 +146,9 @@ class Classifier:
         def arm_out(s, w):
             return abs(k[w][0] - k[s][0]) / H
 
-        raw["reach"] = f["h"] > 0.75 and max(arm_out(5, 9), arm_out(6, 10)) > 0.22
+        # 팔 기준 0.22 → 0.30 (12-01): 가까이 서 있기만 해도 0.23~0.31 로 걸리던 것을 빼고, 실제 손 뻗기(0.37~0.64)는 잡음.
+        # 개 높이 카메라에서는 사람이 늘 화면을 꽉 채워 h > 0.75 는 거의 늘 참 → 사실상 팔 값으로 판단
+        raw["reach"] = f["h"] > 0.75 and max(arm_out(5, 9), arm_out(6, 10)) > 0.30
         why["reach"] = f"몸 높이 {f['h'] * 100:.0f}% · 팔 뻗음 {max(arm_out(5, 9), arm_out(6, 10)):.2f}"
         raw["crouch"] = f["kneeL"] < 110 and f["kneeR"] < 110 and f["torso"] < 35 and motion < 0.6
         why["crouch"] = f"무릎 {f['kneeL']:.0f}° / {f['kneeR']:.0f}°"
