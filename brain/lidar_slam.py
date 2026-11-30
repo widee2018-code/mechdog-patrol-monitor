@@ -109,6 +109,21 @@ def rev_bins(rev, flip: bool) -> dict[int, tuple[float, float]]:
     return bins
 
 
+def odom_change(cmd, front, dt: float, v_ms: float = 0.057, speed_ref: float = 90, w_dps: float = 13.0,
+                turn_ref: float = 40) -> tuple[float, float, float] | None:
+    """보낸 명령으로 추정한 이동량 → BreezySLAM pose_change (dxy mm, dθ °, dt s). 실측: 속도 90 = 0.057 m/s, 회전 40 = 13°/s.
+
+    BreezySLAM 은 지금 위치 + 이 이동량을 출발점으로 둘레를 찾는다. 초음파 20 cm 안이면 펌웨어가 전진을 막으므로 0.
+    회전 부호는 frontier_drive 의 left (반시계 +) = SLAM 각도와 같은 방향. 1초 넘게 끊긴 사이는 쓰지 않음.
+    """
+    if dt <= 0 or dt > 1.0:
+        return None
+    v, left = cmd
+    if front is not None and front < 20 and v > 0:
+        v = 0
+    return (v_ms * v / speed_ref * 1000 * dt, w_dps * left / turn_ref * dt, dt)
+
+
 def rec_path(out_dir, prefix: str) -> Path:
     """녹화 파일 이름: maps/<prefix>_<시각>.jsonl.gz"""
     Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -125,8 +140,12 @@ class Mapper:
     """
 
     def __init__(self, lidar: RPLidar, map_px: int, map_m: float, max_m: float, flip: bool,
-                 hole_mm: int = 600, quality: int = 50, followers: bool = False, record: str | None = None):
+                 hole_mm: int = 600, quality: int = 50, followers: bool = False, record: str | None = None,
+                 odom: dict | None = None):
         self.lidar = lidar
+        # odom = odom_change 인자 (v_ms, speed_ref, w_dps): 주면 cmd·front 로 이동량을 추정해 SLAM 출발점으로 (frontier_drive)
+        self.odom = odom
+        self._t_prev: float | None = None
         self.cmd: tuple[int, int] = (0, 0)   # 지금 로봇견에 보내는 (속도, 회전) — 녹화용
         self.front: float | None = None      # 초음파 앞 거리 cm — 녹화용
         self.note = ""                       # 부르는 쪽 상태 (frontier_drive Driver.state) — 녹화용
@@ -180,9 +199,13 @@ class Mapper:
                     for k in mask:          # 지운 칸은 scan_array 가 양옆 배경 거리로 메운다
                         bins.pop(k, None)
                 dist = scan_array(bins, self.max_mm)
+                pc = None
+                if self.odom and self._t_prev is not None:
+                    pc = odom_change(self.cmd, self.front, t_rev - self._t_prev, **self.odom)
+                self._t_prev = t_rev
                 with self.lock:
                     on = self.map_on
-                    self.slam.update(dist, should_update_map=on)
+                    self.slam.update(dist, pc, should_update_map=on)
                     if not on:
                         self.map_skipped += 1
                     self.path.append(self.slam.getpos())

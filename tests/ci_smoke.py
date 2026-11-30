@@ -1,7 +1,7 @@
 """CI 코드 검사 (.github/workflows/code-check.yml). 로봇·C1·BreezySLAM 없이 몇 분 안에 끝나는 것만.
 
     python tests/ci_smoke.py            # 전부
-    python tests/ci_smoke.py hub drive  # 고른 것만 (hub, sim, drive, followers)
+    python tests/ci_smoke.py hub drive  # 고른 것만 (hub, sim, drive, followers, seen)
 
 검사
 - hub:   공개 주소(cf-connecting-ip)에서 미션·사이렌·촬영·/api/ingest 는 403, 공유기 안 /api/ingest 는 200, 미션이 안 바뀜
@@ -11,6 +11,8 @@
          C1 에 안 보이는 상자가 있어도 초음파로 피해서 완료 (막혀서 목표 제외 0번)
 - followers: brain/followers.py 를 가짜 C1 스캔으로. A 뒤 B·C 를 찾아 지도에서 빼고 이름이 유지되는지,
          벽·앞 물체는 안 빼는지. 허브가 C1 위치를 마커 계산보다 먼저 쓰고, 연결 안 된 개 이름은 버리는지
+- seen:  frontier.limit_seen — C1 을 멀리(8 m) 본 지도라도 서 있던 자리 1.5 m 만 '본 곳'으로 치면
+         탐사 계획이 C1 1.5 m 일 때와 같아야 함 (SLAM 은 멀리 보고 탐사는 가까이, 11-30)
 실패하면 무엇이 틀렸는지 출력하고 종료 코드 1.
 """
 
@@ -219,7 +221,31 @@ def test_followers() -> None:
         check(b.get("pos_src") == "marker", f"C1 위치가 끊기면 마커 계산으로 ({b.get('pos_src')})")
 
 
-TESTS = {"hub": test_hub, "sim": test_sim, "drive": test_drive, "followers": test_followers}
+def test_seen() -> None:
+    print("seen: SLAM 은 멀리, 탐사 계획은 서 있던 자리 1.5 m 안만")
+    import numpy as np
+    import frontier_sim as fs
+    from frontier import Planner, limit_seen, stamp_seen
+    world = fs.default_world()
+
+    def plan(max_m, seen_m=None):
+        known = np.full((fs.MAP_PX, fs.MAP_PX), fs.UNKNOWN, np.uint8)
+        fs.Lidar(world, max_m=max_m).update(known, *fs.START, 0.0)
+        if seen_m:
+            seen = np.zeros_like(known)
+            stamp_seen(seen, fs.START[0] * 1000, fs.START[1] * 1000, seen_m, fs.MAP_M)
+            known = limit_seen(known, seen)
+        return Planner(cell_m=fs.CELL, radius=0.15).plan(known, *fs.START, th=0.0)
+
+    near, far, lim = plan(1.5), plan(8.0), plan(8.0, 1.5)
+    d = lambda p: math.hypot(p.goal.x - fs.START[0], p.goal.y - fs.START[1]) if p.goal else None
+    check(len(far.frontiers) > len(near.frontiers), f"C1 8 m 는 frontier {len(far.frontiers)}개, 1.5 m 는 {len(near.frontiers)}개 (멀리 보면 달라짐)")
+    check(len(lim.frontiers) == len(near.frontiers) and lim.goal is not None and abs(d(lim) - d(near)) < 0.3,
+          f"8 m + 본 곳 1.5 m: frontier {len(lim.frontiers)}개, 목표 {d(lim) and round(d(lim), 2)} m "
+          f"(1.5 m 일 때 {len(near.frontiers)}개, {d(near) and round(d(near), 2)} m 와 같아야)")
+
+
+TESTS = {"hub": test_hub, "sim": test_sim, "drive": test_drive, "followers": test_followers, "seen": test_seen}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or list(TESTS):

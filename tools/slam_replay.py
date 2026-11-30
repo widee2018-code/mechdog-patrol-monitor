@@ -29,7 +29,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "brain"))
 sys.path.insert(0, str(ROOT / "tools"))
-from lidar_slam import MIN_POINTS, RMHC_SLAM, Laser, rev_bins, scan_array  # noqa: E402
+from lidar_slam import MIN_POINTS, RMHC_SLAM, Laser, odom_change, rev_bins, scan_array  # noqa: E402
 from followers import find_followers, names_behind  # noqa: E402
 
 
@@ -70,13 +70,8 @@ def replay(meta: dict, rows: list[dict], cfg: dict) -> dict:
         dt = (r["t"] - t_prev) if t_prev is not None else 0.0
         t_prev = r["t"]
         v, left = r.get("cmd") or (0, 0)
-        if r.get("front") is not None and r["front"] < 20 and v > 0:
-            v = 0                                   # 펌웨어 STOP_CM: 전진 막힘
-        pc = None
-        if cfg["odom"] and dt > 0:
-            mps = cfg["v_ms"] * v / speed_ref
-            dps = cfg["w_dps"] * left / turn_ref
-            pc = (mps * 1000 * dt, dps * dt, dt)
+        pc = (odom_change((v, left), r.get("front"), dt, cfg["v_ms"], speed_ref, cfg["w_dps"], turn_ref)
+              if cfg["odom"] else None)     # frontier_drive 실행 때와 같은 계산
         on = True if cfg["map_moving"] or r.get("map_on") is None else bool(r["map_on"])
         slam.update(dist, pc, should_update_map=on)
         x, y, th = slam.getpos()
@@ -120,7 +115,8 @@ def main() -> None:
     ap.add_argument("--quality", type=int, help="한 번에 지도를 바꾸는 세기 (기본: 녹화 때 값)")
     ap.add_argument("--sigma-xy", type=float, default=100, help="위치 찾는 범위 mm (BreezySLAM 기본 100)")
     ap.add_argument("--sigma-theta", type=float, default=20, help="방향 찾는 범위 ° (BreezySLAM 기본 20)")
-    ap.add_argument("--odom", action="store_true", help="보낸 명령으로 이동량을 추정해 출발점으로")
+    ap.add_argument("--odom", action="store_true", help="보낸 명령으로 이동량을 추정해 출발점으로 (기본: 녹화 때 켰으면 켬)")
+    ap.add_argument("--no-odom", action="store_true", help="이동량 끄기")
     ap.add_argument("--v-ms", type=float, default=0.057, help="속도 90 일 때 m/s (실측)")
     ap.add_argument("--w-dps", type=float, default=13.0, help="회전 40 일 때 °/s (실측)")
     ap.add_argument("--map-moving", action="store_true", help="움직일 때도 지도에 그림 (기본: 녹화 때처럼)")
@@ -140,16 +136,20 @@ def main() -> None:
             plt.rcParams["font.family"] = f
             break
     plt.rcParams["axes.unicode_minus"] = False
-    base = {"max": a.max or float(meta.get("max", 8.0)), "hole": a.hole or int(meta.get("hole", 600)),
+    rec_odom = "no_odom" in meta and not meta["no_odom"]      # 11-30 이후 녹화: 실행 때 이동량을 썼는지
+    base = {"max": a.max or float(meta.get("slam_max") or meta.get("max", 8.0)), "hole": a.hole or int(meta.get("hole", 600)),
             "quality": a.quality or int(meta.get("quality", 50)), "sigma_xy": a.sigma_xy, "sigma_theta": a.sigma_theta,
-            "odom": a.odom, "v_ms": a.v_ms, "w_dps": a.w_dps, "map_moving": a.map_moving, "seed": a.seed,
+            "odom": (a.odom or rec_odom) and not a.no_odom, "v_ms": a.v_ms, "w_dps": a.w_dps, "map_moving": a.map_moving, "seed": a.seed,
             "flip": bool(meta.get("flip", False)),
             "followers": not a.no_followers and not meta.get("no_followers") and bool(names_behind(meta.get("name") or meta.get("dog")))}
     secs = rows[-1]["t"] - rows[0]["t"]
     moving = sum(1 for r in rows if (r.get("cmd") or [0, 0]) != [0, 0])
     print(f"{a.file}: {len(rows)}바퀴, {secs:.0f}초, 명령 보낸 바퀴 {moving} · 녹화 설정 max {base['max']} m, hole {base['hole']} mm, "
-          f"quality {base['quality']}, B·C 빼기 {'켬' if base['followers'] else '끔'}")
-    if a.compare:
+          f"quality {base['quality']}, 이동량 {'켬' if base['odom'] else '끔'}, B·C 빼기 {'켬' if base['followers'] else '끔'}")
+    if a.compare and rec_odom:   # 새 녹화(SLAM 3 m · 이동량): 예전 설정과 비교
+        presets = [("녹화 설정 그대로", {}), ("이동량 끔", {"odom": False}), ("예전 (1.5 m · 600 · 이동량 끔)", {"max": 1.5, "hole": 600, "odom": False}),
+                   ("SLAM 2 m", {"max": 2.0}), ("SLAM 4 m", {"max": 4.0}), ("벽 두께 600", {"hole": 600})]
+    elif a.compare:
         presets = [("녹화 설정 그대로", {}),
                    ("+ 이동량", {"odom": True}),
                    ("+ 이동량 · 범위 ±40 mm ±6°", {"odom": True, "sigma_xy": 40, "sigma_theta": 6}),

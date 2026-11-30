@@ -22,6 +22,13 @@ lidar_slam.py 의 SLAM 을 그대로 돌리면서, frontier.py 로 목표·경�
     - 길막힘: 몸이 막혀 목표를 --max-fails(3)번 연달아 빼거나, 남은 frontier 가 막혀서 뺀 곳뿐이면 멈추고
       대시보드에 경보 (explore state "blocked"). 그동안 명령을 안 보내니 teleop.py 로 옮기고 g 로 다시 시작
 
+SLAM 과 탐사 계획의 거리 (11-30, 녹화 비교로 정함):
+    - SLAM 위치 맞추기는 C1 --slam-max(기본 --max 와 3 m 중 큰 값)까지 쓴다. 1.5 m 만 쓰면 맞출 벽이 적어
+      위치가 미끄러지고 같은 벽이 두 겹으로 찍혔다 (tools/slam_replay.py: 1.5 m 튐 9~15번 → 3 m 0~3번)
+    - 탐사 계획에서는 서 있던 자리 --max 안만 '본 곳'으로 친다 → 방이 다 보여도 예전처럼 걸어가며 탐사
+    - 보낸 명령으로 이동량을 추정해 SLAM 출발점으로 준다 (--no-odom 으로 끔), 벽 두께 --hole 기본 300
+    - --record 로 녹화해 두면 Mac 에서 tools/slam_replay.py --compare 로 설정을 바꿔 비교할 수 있다
+
 대시보드 미션 (--hub 가 있으면, --no-mission 으로 끔):
     ▶ 탐사 시작(EXPLORE) → g 와 같음 · 사람 발견(SUSPECT)·포위·인계·대기 → 멈추고 명령 안 보냄 (A 는 teleop 으로)
     사건 중에는 g 를 무시. --behind B 면 B 가 마커를 놓친 동안 서서 기다림 (#11)
@@ -51,7 +58,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from frontier import FREE_MIN, OCC_MAX, Planner, direction_ko, korean_font  # noqa: E402
+from frontier import FREE_MIN, OCC_MAX, Planner, direction_ko, korean_font, limit_seen, stamp_seen  # noqa: E402
 
 CMD_PORT = 9100
 INCIDENT = {"SUSPECT", "CONFIRM", "CONTAIN", "HANDOVER", "REGROUP"}   # server/app.py INCIDENT_STATES
@@ -487,9 +494,14 @@ def main() -> None:
     g.add_argument("--baud", type=int, default=BAUD_C1)
     g.add_argument("--map-m", type=float, default=12.0)
     g.add_argument("--map-px", type=int, default=600)
-    g.add_argument("--max", type=float, default=8.0)
+    g.add_argument("--max", type=float, default=8.0,
+                   help="탐사 계획에서 '본 곳'으로 치는 거리 m (서 있던 자리 기준, 시연 1.5)")
+    g.add_argument("--slam-max", type=float,
+                   help="SLAM 위치 맞추기에 쓰는 C1 거리 m (기본: --max 와 3 중 큰 값). 1.5 m 만 쓰면 맞출 벽이 적어 위치가 미끄러짐 (11-30 녹화 비교)")
+    g.add_argument("--no-odom", action="store_true", help="보낸 명령으로 이동량을 추정해 SLAM 에 주는 것 끄기")
+    g.add_argument("--w-dps", type=float, default=13.0, help="회전 40 일 때 실측 °/s (이동량 추정)")
     g.add_argument("--flip", action="store_true")
-    g.add_argument("--hole", type=int, default=600, help="벽 두께 mm (작을수록 또렷 · 300 정도 시도)")
+    g.add_argument("--hole", type=int, default=300, help="벽 두께 mm (11-30: 300 + 이동량 + SLAM 3 m 가 가장 깨끗, 예전 600)")
     g.add_argument("--quality", type=int, default=50, help="스캔 한 번이 지도를 바꾸는 세기 0~255")
     g.add_argument("--raw-view", action="store_true", help="정리 안 한 원본 지도를 창·대시보드에 표시")
     g.add_argument("--map-moving", action="store_true",
@@ -522,9 +534,15 @@ def main() -> None:
     info, (status, _) = lidar.info(), lidar.health()
     print(f"[{port}] C1 model={info['model']} 상태={status}")
     from followers import names_behind
+    a.slam_max = a.slam_max or max(a.max, 3.0)
+    odom = None if a.no_odom else {"v_ms": a.v_ms, "speed_ref": a.speed, "w_dps": a.w_dps}
     rec = rec_path(a.out, "drive") if a.record else None
-    mapper = Mapper(lidar, a.map_px, a.map_m, a.max, a.flip, a.hole, a.quality,
-                    followers=not a.no_followers and bool(names_behind(a.name)), record=rec)
+    mapper = Mapper(lidar, a.map_px, a.map_m, a.slam_max, a.flip, a.hole, a.quality,
+                    followers=not a.no_followers and bool(names_behind(a.name)), record=rec, odom=odom)
+    print(f"SLAM: C1 {a.slam_max:g} m 까지로 위치 맞춤, 벽 두께 {a.hole} mm, 이동량 {'켬' if odom else '끔'} · "
+          f"탐사 계획: 서 있던 자리 {a.max:g} m 안만 본 곳으로")
+    seen = np.zeros((a.map_px, a.map_px), np.uint8)   # 탐사 계획에서 '본 곳' (서 있던 자리 둘레 --max)
+    plan_grid = (lambda: limit_seen(mapper.snapshot()[0], seen)) if a.max < a.slam_max else (lambda: mapper.snapshot()[0])
     if rec:
         mapper.record_meta({"program": "frontier_drive", **{k: v for k, v in vars(a).items()}})
         print(f"녹화: {rec}")
@@ -628,7 +646,9 @@ def main() -> None:
                 drv.state = "hold"
                 log("SLAM 위치가 1초 넘게 안 바뀜 → 멈춤 (C1 연결 확인 후 g)", "warn")
             front = link.front_cm if link and link.fresh(1.5) else None
-            v, left = drv.step(now, x, y, th, lambda: mapper.snapshot()[0], wait=wait, front_cm=front)
+            if mapper.map_on and pos is not None:
+                stamp_seen(seen, pos[0], pos[1], a.max, a.map_m)   # 서서 지도에 그리는 동안의 자리
+            v, left = drv.step(now, x, y, th, plan_grid, wait=wait, front_cm=front)
             mapper.cmd, mapper.front, mapper.note = (int(v), int(left)), front, drv.state   # 녹화용 (재생 때 이동량 추정)
             if (v, left) != (0, 0):
                 if now - last_send >= 0.1:

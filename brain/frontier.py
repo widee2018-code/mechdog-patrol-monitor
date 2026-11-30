@@ -36,6 +36,23 @@ FREE_MIN = 170   # 이보다 밝으면 빈 칸
 STEPS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 
 
+def stamp_seen(mask: np.ndarray, x_mm: float, y_mm: float, radius_m: float, map_m: float) -> None:
+    """서 있던 자리 둘레 radius_m 을 '본 곳'(1)으로 표시 (mask 는 SLAM 지도와 같은 크기, 행 = y, 열 = x)."""
+    s = mask.shape[0] / (map_m * 1000)
+    cv2.circle(mask, (int(round(x_mm * s)), int(round(y_mm * s))), max(1, int(round(radius_m * 1000 * s))), 1, -1)
+
+
+def limit_seen(grid: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """탐사 계획용 지도: '본 곳' 밖은 아직 안 본 칸(UNKNOWN)으로.
+
+    SLAM 은 위치를 맞추려고 멀리(--slam-max)까지 보지만, 그러면 방 가운데서 방이 다 보여 frontier 가 없어진다.
+    그래서 계획에서는 개가 서 있던 자리 --max 안만 본 것으로 친다 (예전 --max 1.5 SLAM 과 같은 탐사 동작).
+    """
+    out = grid.copy()
+    out[mask == 0] = UNKNOWN
+    return out
+
+
 @dataclass
 class Frontier:
     x: float            # 목표 칸 (덩어리 중 경로 비용이 가장 작은 칸), 지도 m
