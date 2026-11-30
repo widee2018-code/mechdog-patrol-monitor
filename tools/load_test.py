@@ -132,7 +132,7 @@ def summarize(a, samples, pose, slam, t_end) -> dict:
     if len(bats) >= 2:
         (t1, (v1, p1)), (t2, (v2, p2)) = bats[0], bats[-1]
         out["battery"] = {"start_v": v1, "start_pct": p1, "end_v": v2, "end_pct": p2,
-                          "pct_per_h": round((p1 - p2) / ((t2 - t1) / 3600), 1) if t2 > t1 else None}
+                          "pct_per_h": round((p1 - p2) / ((t2 - t1) / 3600), 1) if t2 - t1 >= 60 else None}   # 1분 미만은 의미 없음
     checks = {
         "throttled 0x0": out["throttled_ok"],
         "온도 < 80 °C": None if out["temp_max"] is None else out["temp_max"] < 80,
@@ -141,7 +141,16 @@ def summarize(a, samples, pose, slam, t_end) -> dict:
     if "pose_rate" in out:
         checks["추론 ≥ 3 회/초"] = None if not out["pose_rate"] else out["pose_rate"]["median"] >= 3
     out["checks"] = checks
-    out["pass"] = all(v for v in checks.values() if v is not None) and any(v is not None for v in checks.values())
+    # 측정이 제대로 안 됐으면 통과·미달을 판정하지 않는다 (켠 프로그램의 숫자가 없거나, 중간에 멈췄거나, 너무 짧음)
+    invalid = []
+    if pose is not None and not out.get("pose_rate"):
+        invalid.append("추론 값 없음")
+    if slam is not None and not out.get("slam_hz"):
+        invalid.append("SLAM 값 없음")
+    if t_end < a.warmup + 30:
+        invalid.append(f"너무 짧음 ({t_end:.0f}초, 최소 {a.warmup + 30:.0f}초)")
+    out["invalid"] = invalid
+    out["pass"] = None if invalid else all(v for v in checks.values() if v is not None)
     return out
 
 
@@ -157,8 +166,11 @@ def summary_text(r: dict, label: str) -> str:
     if r["temp_max"] is not None: parts.append(f"최고 {r['temp_max']:.1f} °C")
     if r["load5_end"] is not None: parts.append(f"load(5분) {r['load5_end']:.2f}")
     if r.get("battery"):
-        b = r["battery"]; parts.append(f"배터리 {b['start_pct']:.0f}→{b['end_pct']:.0f}% ({b['pct_per_h']} %/h)")
-    parts.append("→ 통과" if r["pass"] else "→ 기준 미달: " + ", ".join(k for k, v in r["checks"].items() if v is False))
+        b = r["battery"]; parts.append(f"배터리 {b['start_pct']:.0f}→{b['end_pct']:.0f}%" + (f" ({b['pct_per_h']} %/h)" if b["pct_per_h"] is not None else ""))
+    if r["invalid"]:
+        parts.append("→ 측정 안 됨: " + ", ".join(r["invalid"]))
+    else:
+        parts.append("→ 통과" if r["pass"] else "→ 기준 미달: " + ", ".join(k for k, v in r["checks"].items() if v is False))
     return " · ".join(parts)
 
 
